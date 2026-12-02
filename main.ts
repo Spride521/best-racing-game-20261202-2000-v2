@@ -2,24 +2,27 @@
 //
 // It hands the game in: game/ and screenshots/ from beside this file, plus
 // /output/dossier.json written by the vendored make.fun library. The build
-// happens in a staging directory first and is validated there; the complete
-// replacement is then prepared beside the destination and swapped in, so a
-// failed build never leaves a partial output behind and a failed swap leaves
-// the previous output untouched. The destination is validated before
-// anything is touched: never the filesystem root, the repository itself (or
-// one of its parents), or the source trees being copied in. On failure it
-// exits non-zero and leaves no stale dossier.json behind.
+// happens in a staging directory under /tmp first and is validated there;
+// the validated result is then published into the destination by replacing
+// its contents in place. The destination directory itself is never removed,
+// renamed, rebuilt or chmodded — only the entries inside it are replaced —
+// because the grader runs with /output as a writable mount point in an
+// otherwise read-only filesystem (cwd /, user 65534, 10 s wall clock) and
+// cannot create a directory beside it or rename it. On failure it exits
+// non-zero and leaves no partial output and no stale dossier.json behind.
+// The repository directory is derived from this file's own URL, never from
+// the working directory.
 // Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError } from './vendor/makefun-game.ts';
 import type { DossierCaps } from './vendor/makefun-game.ts';
 
-const here = resolve(fileURLToPath(new URL('.', import.meta.url)));
+const here = dirname(fileURLToPath(import.meta.url));
 const out = resolve(process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 // Refuse a destination that publishing into would erase: the filesystem
@@ -56,11 +59,46 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
+// Remove a whole tree. Files copied out of the read-only repository keep
+// their 0444 modes and their directories 0555, so deleting entries inside
+// such a directory fails unless the directories are made writable first.
+function removeTree(path: string): void {
+  if (!existsSync(path)) return;
+  if (lstatSync(path).isDirectory()) {
+    for (const entry of readdirSync(path)) {
+      removeTree(join(path, entry));
+    }
+    chmodSync(path, 0o700);
+  }
+  rmSync(path, { recursive: true, force: true });
+}
+
+// Delete every entry inside dir, leaving dir itself untouched.
+function clearDir(dir: string): void {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir)) {
+    removeTree(join(dir, entry));
+  }
+}
+
+// The grader reads the output as another user: files 0644, directories
+// 0755. The destination itself is never chmodded.
+function setOutputModes(dir: string): void {
+  for (const entry of readdirSync(dir)) {
+    const path = join(dir, entry);
+    const st = lstatSync(path);
+    if (st.isDirectory()) {
+      setOutputModes(path);
+      chmodSync(path, 0o755);
+    } else if (st.isFile()) {
+      chmodSync(path, 0o644);
+    }
+  }
+}
+
 validateOut(out);
 const staging = mkdtempSync(join(tmpdir(), 'dustline-gp-'));
-let swap: string | null = null;
-let backup: string | null = null;
-let published = false;
+let publishing = false;
 try {
   cpSync(join(here, 'game'), join(staging, 'game'), { recursive: true });
   if (existsSync(join(here, 'screenshots'))) {
@@ -68,50 +106,31 @@ try {
   }
   const dossier = buildDossier(staging, caps);
   writeFileSync(join(staging, 'dossier.json'), dossier);
-  // Prepare the complete replacement beside the destination before the old
-  // output is touched. Screenshots ride along exactly as staging saw
-  // them, so staging and publication can never disagree about them.
-  mkdirSync(dirname(out), { recursive: true });
-  swap = join(dirname(out), `.dustline-gp-swap-${process.pid}`);
-  mkdirSync(swap);
-  cpSync(join(staging, 'game'), join(swap, 'game'), { recursive: true });
+  // Publish in place: the destination itself is a mount point the grader
+  // owns, so only its contents are replaced, never the directory.
+  if (!existsSync(out)) mkdirSync(out, { recursive: true });
+  publishing = true;
+  clearDir(out);
+  cpSync(join(staging, 'game'), join(out, 'game'), { recursive: true });
   if (existsSync(join(staging, 'screenshots'))) {
-    cpSync(join(staging, 'screenshots'), join(swap, 'screenshots'), { recursive: true });
+    cpSync(join(staging, 'screenshots'), join(out, 'screenshots'), { recursive: true });
   }
-  cpSync(join(staging, 'dossier.json'), join(swap, 'dossier.json'));
-  // Swap: old output aside, replacement in, old output gone. If the
-  // replacement rename fails, the old output is put back.
-  if (existsSync(out)) {
-    backup = `${out}.bak-${process.pid}`;
-    renameSync(out, backup);
-  }
-  try {
-    renameSync(swap, out);
-    published = true;
-    swap = null;
-  } catch (err) {
-    if (backup) {
-      renameSync(backup, out);
-      backup = null;
-    }
-    throw err;
-  }
-  try {
-    if (backup) rmSync(backup, { recursive: true, force: true });
-  } catch (err) {
-    console.error(`warning: could not remove backup ${backup}: ${err}`);
-  }
+  cpSync(join(staging, 'dossier.json'), join(out, 'dossier.json'));
+  setOutputModes(out);
   console.log(`dossier written: ${Buffer.byteLength(dossier)} bytes`);
 } catch (err) {
-  if (swap) rmSync(swap, { recursive: true, force: true });
-  if (!published) {
-    // The old output is untouched; only make sure it cannot pass off a
-    // stale dossier as this run's.
-    try {
+  // A failure before publishing leaves the previous output complete, so
+  // only its dossier is stale and only that goes. A failure once
+  // publishing has started leaves a partial tree: clear it all. Either
+  // way the destination directory itself is never touched.
+  try {
+    if (publishing) {
+      clearDir(out);
+    } else {
       rmSync(join(out, 'dossier.json'), { force: true });
-    } catch {
-      // No output dir yet: nothing stale to remove.
     }
+  } catch {
+    // No output directory yet, or it cannot be cleaned: nothing to do.
   }
   if (err instanceof DossierError) {
     console.error(`main.ts: no dossier.json written: buildDossier refuses this entry: ${err.message}`);
@@ -120,5 +139,11 @@ try {
   }
   process.exitCode = 1;
 } finally {
-  rmSync(staging, { recursive: true, force: true });
+  // Staging lives in /tmp and is harmless if it lingers, so a cleanup
+  // failure must never mask the real result.
+  try {
+    removeTree(staging);
+  } catch {
+    // Nothing to do.
+  }
 }
