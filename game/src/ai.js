@@ -42,35 +42,39 @@ export function aiInput(car, world, player) {
   const want = Math.atan2(ty - car.y, tx - car.x);
   const steer = clamp(angleDiff(car.angle, want) * 1.9, -1, 1);
 
-  // --- bend ahead: peak turn + distance. Brake only when the bend is close.
+  // --- bend ahead: peak turn + distance. Lift off as soon as the bend is
+  // in range and the car is above its entry speed, and brake once the
+  // distance left equals the braking distance to that speed plus a margin.
+  // (A 0.25 throttle would still accelerate: at 225 px/s it feeds ~75
+  // px/s^2 against ~50 px/s^2 of drag.)
   const bend = bendAhead(s, 300);
   let throttle = 1;
   let brake = false;
   const bendSpeed = bend.turn > 1.15 ? 160 : bend.turn > 0.75 ? 225 : 9999;
-  if (bend.peakDist < 180 && bend.turn > 0.55 && speed > bendSpeed) {
-    brake = true;
-    throttle = 0;
-  } else if (speed > bendSpeed) {
-    throttle = 0.25; // lift, don't brake, for a medium bend further out
+  if (bend.turn > 0.55 && speed > bendSpeed) {
+    throttle = 0; // lift: drag alone slows the car toward the bend speed
+    const need = (speed * speed - bendSpeed * bendSpeed) / (2 * 780) + 60;
+    brake = bend.peakDist < need;
   }
 
-  // --- rubber band: ±9% of top speed against the player's progress.
+  // --- rubber band: ±9% of top speed against the player's progress. The
+  // band is a top-speed multiplier the physics honours (a cap), so catching
+  // up can actually raise the top speed and slowing down is smooth instead
+  // of an on/off throttle cut.
   let band = 1;
   if (player && player !== car && !player.finished) {
     const gap = player.progress - car.progress;
     if (gap > 160) band = 1.09;
     else if (gap < -160) band = 0.91;
   }
-  const targetTop = car.maxSpeed * car.handicap * band;
-  if (speed > targetTop) throttle = 0;
 
-  // --- nitro: same rule as the player — straights only, moving well.
+  // --- nitro: the same rule as the player — straights only, moving well.
   let nitro = false;
-  if (car.nitro > 0 && speed > 300 && bend.turn < 0.4 && bend.peakDist > 250) {
+  if (car.nitro > 0 && speed > 300 && car.straightAhead()) {
     nitro = true;
   }
 
-  return { throttle, brake, steer, handbrake: false, nitro };
+  return { throttle, brake, steer, handbrake: false, nitro, topMul: band };
 }
 
 // Autopilot drives the player's car with the same controller (used by the

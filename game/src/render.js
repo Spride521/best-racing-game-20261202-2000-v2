@@ -23,13 +23,16 @@ export class Renderer {
     this.shake = 0;
   }
 
-  // Camera follows the player, clamped to the world; shake decays.
-  updateCamera(player, rng) {
+  // Camera follows the player, clamped to the world; shake decays. The
+  // smoothing and the shake decay scale with the elapsed frame time, so
+  // the camera feels the same at 30, 60 and 120 Hz.
+  updateCamera(player, rng, dt) {
     const tx = clamp(player.x - W / 2, WORLD.x0 - 140, WORLD.x1 - W + 140);
     const ty = clamp(player.y - H / 2, WORLD.y0 - 140, WORLD.y1 - H + 140);
-    this.camX += (tx - this.camX) * 0.12;
-    this.camY += (ty - this.camY) * 0.12;
-    this.shake *= 0.86;
+    const k = 1 - Math.exp(-(dt || 1 / 60) * 7);
+    this.camX += (tx - this.camX) * k;
+    this.camY += (ty - this.camY) * k;
+    this.shake *= Math.exp(-(dt || 1 / 60) * 9);
     if (this.shake < 0.2) this.shake = 0;
     this.shakeX = (rng() * 2 - 1) * this.shake;
     this.shakeY = (rng() * 2 - 1) * this.shake;
@@ -71,6 +74,7 @@ export class Renderer {
     if (G.state !== 'title') this.drawHUD(G);
     if (G.state === 'title') this.drawTitle(G);
     if (G.state === 'countdown') this.drawCountdown(G);
+    if (G.state === 'racing' && G.goTimer > 0) this.drawGo(G);
     if (G.state === 'paused') this.drawPaused();
     if (G.state === 'finished') this.drawResults(G);
   }
@@ -489,11 +493,16 @@ export class Renderer {
       ctx.lineWidth = 4;
       ctx.stroke();
     }
-    if (lights >= 3) {
-      ctx.fillStyle = '#37e05a';
-      ctx.font = 'bold 64px sans-serif';
-      ctx.fillText('GO!', W / 2, 330);
-    }
+  }
+
+  // GO is drawn for 0.9 s after controls go live, in the racing state —
+  // never inside the countdown, where it could vanish before a frame.
+  drawGo(G) {
+    const ctx = this.ctx;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#37e05a';
+    ctx.font = 'bold 64px sans-serif';
+    ctx.fillText('GO!', W / 2, 330);
   }
 
   drawPaused() {

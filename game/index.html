@@ -19,10 +19,12 @@
   }
   canvas {
     display: block;
-    width: 1280px;
-    height: 800px;
-    max-width: 100vw;
-    max-height: 100vh;
+    /* Keep the 8:5 frame whatever the viewport: the width is capped by the
+       viewport width and by the viewport height, so a portrait or
+       ultrawide window never squashes the track, the cars or the HUD. */
+    width: min(1280px, 100vw, 160vh);
+    aspect-ratio: 8 / 5;
+    height: auto;
     background: #3f8f3a;
   }
 </style>

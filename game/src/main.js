@@ -4,7 +4,7 @@
 
 import { mulberry32, clamp } from './rng.js';
 import { TRACK_LENGTH, pointAt, PICKUPS } from './track.js';
-import { Car, TOTAL_LAPS, collideCars } from './car.js';
+import { Car, TOTAL_LAPS, collideCars, resolvePickups } from './car.js';
 import { aiInput, autopilotInput } from './ai.js';
 import { Sound } from './audio.js';
 import { Renderer, fmtTime } from './render.js';
@@ -44,7 +44,8 @@ const G = {
   raceTime: 0, // race clock, advances only while racing
   countdownT: 0,
   countdownLights: 0,
-  lapStartTime: 0,
+  goTimer: 0, // GO cue shown briefly after controls go live
+  finishGrace: 0, // seconds since the player finished; the field races on
   lapTimes: [],
   lastLap: 0,
   bestLap: 0,
@@ -81,7 +82,8 @@ function gridCars() {
   }
   G.raceTime = 0;
   world.time = 0;
-  G.lapStartTime = 0;
+  G.goTimer = 0;
+  G.finishGrace = 0;
   G.lapTimes = [];
   G.lastLap = 0;
   G.bestLap = 0;
@@ -97,6 +99,7 @@ function startRace() {
   G.state = 'countdown';
   G.countdownT = 0;
   G.countdownLights = 0;
+  clearOneShot();
   sound.countBeep(false);
 }
 
@@ -122,6 +125,13 @@ function computePositions() {
 const keys = new Set();
 let nitroEdge = false;
 let pausedFrom = null;
+
+// A one-shot input (a Space press) must not survive a state boundary:
+// a press on the title screen, in pause, or during the countdown must not
+// burn a nitro charge on a later racing step.
+function clearOneShot() {
+  nitroEdge = false;
+}
 
 function playerInput() {
   const up = keys.has('ArrowUp') || keys.has('KeyW');
@@ -156,9 +166,11 @@ addEventListener('keydown', (e) => {
     if (G.state === 'racing' || G.state === 'countdown') {
       pausedFrom = G.state;
       G.state = 'paused';
+      clearOneShot();
       sound.setPaused(true);
     } else if (G.state === 'paused') {
       G.state = pausedFrom || 'racing';
+      clearOneShot();
       sound.setPaused(false);
     }
   }
@@ -167,24 +179,39 @@ addEventListener('keydown', (e) => {
 addEventListener('keyup', (e) => keys.delete(e.code));
 addEventListener('pointerdown', () => {
   sound.unlock();
+  clearOneShot();
   if (G.state === 'title' || G.state === 'finished') startRace();
 });
-addEventListener('blur', () => keys.clear());
+addEventListener('blur', () => {
+  keys.clear();
+  clearOneShot();
+});
 
 // ---- simulation ----
 function stepSim(dt) {
+  // Sample every car's controls from one common world state first, then
+  // move them: no car gets to act on a rival's already-moved position.
+  const inputs = cars.map((car) => {
+    if (car.isPlayer && !AUTOPILOT) return playerInput();
+    if (car.isPlayer) return autopilotInput(car, world);
+    return aiInput(car, world, player);
+  });
   // Two physics substeps per fixed update.
   for (let sub = 0; sub < 2; sub++) {
     const h = dt / 2;
-    for (const car of cars) {
-      let input;
-      if (car.isPlayer && !AUTOPILOT) input = playerInput();
-      else if (car.isPlayer) input = autopilotInput(car, world);
-      else input = aiInput(car, world, player);
-      if (input.nitro) car.tryNitro();
-      car.substep(h, input, world);
+    const before = cars.map((c) => ({ x: c.x, y: c.y }));
+    for (let i = 0; i < cars.length; i++) {
+      const car = cars[i];
+      if (inputs[i].nitro) car.tryNitro();
+      car.substep(h, inputs[i], world);
     }
-    collideCars(cars, world);
+    resolvePickups(cars, world);
+    collideCars(cars, world, before);
+    // A collision can shove a car across a gate line; credit that crossing
+    // (at the end of the substep) so the car is never stuck on a gate.
+    for (let i = 0; i < cars.length; i++) {
+      cars[i].checkGateCrossings(before[i].x, before[i].y, cars[i].x, cars[i].y, world.time + h, 0);
+    }
     world.time += h;
     G.raceTime = world.time;
   }
@@ -192,14 +219,11 @@ function stepSim(dt) {
   for (const pk of PICKUPS) {
     if (pk.taken && world.time >= pk.respawnAt) pk.taken = false;
   }
-  // Lap timing for the player.
-  if (player.lap > G.lapTimes.length) {
-    const t = G.raceTime - G.lapStartTime;
-    G.lapTimes.push(t);
-    G.lastLap = t;
-    if (!G.bestLap || t < G.bestLap) G.bestLap = t;
-    G.lapStartTime = G.raceTime;
-  }
+  // Lap timing follows the player's own lap records (a revoked lap pops
+  // its time back off, so the splits stay honest).
+  G.lapTimes = player.lapTimes;
+  G.lastLap = player.lapTimes.length ? player.lapTimes[player.lapTimes.length - 1] : 0;
+  G.bestLap = player.lapTimes.length ? Math.min(...player.lapTimes) : 0;
   computePositions();
   for (const car of cars) car.leaveMarks(world);
   // Events: sounds + shake.
@@ -217,26 +241,39 @@ function stepSim(dt) {
   world.events.length = 0;
   // HUD clock freezes at the player's finish time.
   G.hudTime = player.finished ? player.finishTime : G.raceTime;
+  // The player finishing does not freeze the field: the rest keep racing
+  // until they finish (or a 25 s grace period expires), and the results
+  // screen only opens then, with the trailing cars marked unfinished.
   if (player.finished && G.state === 'racing') {
-    G.state = 'finished';
-    sound.finish();
+    G.finishGrace += dt;
+    const allDone = cars.every((c) => c.finished);
+    if (allDone || G.finishGrace > 25) {
+      G.state = 'finished';
+      clearOneShot();
+      sound.finish();
+    }
   }
 }
 
 function update(dt) {
   if (G.state === 'countdown') {
     G.countdownT += dt;
+    // A light every 0.65 s: the third light shows for a full beat before
+    // the start, and GO then shows for 0.9 s after controls go live.
     const lights = Math.min(3, Math.floor(G.countdownT / 0.65));
     if (lights > G.countdownLights) {
       G.countdownLights = lights;
       sound.countBeep(lights >= 3);
     }
-    if (G.countdownT >= 1.95) {
+    if (G.countdownT >= 2.6) {
       G.state = 'racing';
+      G.goTimer = 0.9;
+      clearOneShot();
     }
     return;
   }
   if (G.state !== 'racing') return;
+  if (G.goTimer > 0) G.goTimer -= dt;
   stepSim(dt);
 }
 
@@ -255,7 +292,7 @@ function frame(now) {
     steps += 1;
   }
   if (steps === 5) acc = 0; // drop the backlog rather than spiral
-  renderer.updateCamera(player, G.visualRng);
+  renderer.updateCamera(player, G.visualRng, elapsed);
   sound.update(
     clamp(Math.abs(player.vf) / player.maxSpeed, 0, 1),
     keys.has('ArrowUp') || keys.has('KeyW') ? 1 : 0,
@@ -336,10 +373,12 @@ window.__gameState = function () {
     trackLength: TRACK_LENGTH,
     gate: TRACK_LENGTH / 8,
     countdownLights: G.countdownLights,
+    goTimer: G.goTimer,
     cars: cars.map((c) => ({
       name: c.name, lap: c.lap, progress: Math.round(c.progress),
       finished: c.finished, finishTime: c.finishTime,
       x: Math.round(c.x), y: Math.round(c.y),
+      vf: Math.round(c.vf), offTrack: c.offTrack,
     })),
   };
 };
@@ -357,6 +396,9 @@ window.__debug = {
     player.prevS = ((s % TRACK_LENGTH) + TRACK_LENGTH) % TRACK_LENGTH;
     player.hint = p.index;
     player.near = null;
+  },
+  grantNitro(n) {
+    player.nitro = n;
   },
   state() {
     return G.state;

@@ -98,8 +98,12 @@ export function pointAt(s) {
   };
 }
 
-// Nearest sample to (x, y), searching a window around a hint index and
-// falling back to a full scan when the hint is stale (e.g. after a teleport).
+// Nearest point on the centreline polyline, searching a window around a
+// hint index and falling back to a full scan when the hint is stale (e.g.
+// after a teleport). The projection is onto the finite segment between two
+// samples (clamped), never onto an unbounded tangent: the reported arc
+// length and lateral offset are continuous as the car moves, so a change of
+// nearest sample cannot jump the car across a checkpoint.
 export function nearest(x, y, hint) {
   let best = -1;
   let bestD = Infinity;
@@ -126,23 +130,44 @@ export function nearest(x, y, hint) {
   } else {
     scan(0, points.length);
   }
-  const p = points[best];
+  const n = points.length;
+  // Project onto the two segments adjacent to the nearest sample and keep
+  // the closer projected point.
+  const segProj = (p, q) => {
+    const dx = q.x - p.x;
+    const dy = q.y - p.y;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 0 ? ((x - p.x) * dx + (y - p.y) * dy) / len2 : 0;
+    t = clamp(t, 0, 1);
+    const px = p.x + dx * t;
+    const py = p.y + dy * t;
+    const ex = x - px;
+    const ey = y - py;
+    return {
+      px, py, d2: ex * ex + ey * ey,
+      s: wrap(p.cum + t * p.seg, TRACK_LENGTH),
+      nx: p.nx, ny: p.ny, angle: p.angle,
+    };
+  };
+  const a = points[best];
+  const b = points[(best + 1) % n];
+  const c = points[(best - 1 + n) % n];
+  const r1 = segProj(a, b);
+  const r2 = segProj(c, a);
+  const r = r1.d2 <= r2.d2 ? r1 : r2;
   // Signed lateral offset: positive = left of travel direction.
-  const dx = x - p.x;
-  const dy = y - p.y;
-  const lateral = dx * p.nx + dy * p.ny;
-  const along = dx * Math.cos(p.angle) + dy * Math.sin(p.angle);
+  const lateral = (x - r.px) * r.nx + (y - r.py) * r.ny;
   return {
     index: best,
-    s: wrap(p.cum + along, TRACK_LENGTH),
+    s: r.s,
     lateral,
-    dist: Math.sqrt(bestD),
-    // The nearest centreline sample itself (kerb soft-wall needs it).
-    x: p.x,
-    y: p.y,
-    nx: p.nx,
-    ny: p.ny,
-    angle: p.angle,
+    dist: Math.sqrt(r.d2),
+    // The projected point on the centreline (kerb soft-wall needs it).
+    x: r.px,
+    y: r.py,
+    nx: r.nx,
+    ny: r.ny,
+    angle: r.angle,
   };
 }
 
